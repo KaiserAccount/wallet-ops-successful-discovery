@@ -15,6 +15,7 @@ import re
 import socket
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -42,6 +43,32 @@ TRACKER_BASE = "https://data.solanatracker.io"
 PAGE_LIMIT, MAX_PAGES = 20, 23
 REALIZED_FLOOR_USD = Decimal("50")
 PROMOTE_CAP = 100
+# Replay of a 0.1 SOL copy. Same constants the t129/t130 tape replay used.
+REPLAY_LAGS = (10, 35)
+REPLAY_SLIPPAGE = Decimal("0.04")
+REPLAY_FIXED_FEE_SOL = Decimal("0.008")
+REPLAY_SIZE_SOL = Decimal("0.1")
+REPLAY_MULT_CAP = Decimal("10")
+COPYABILITY_PROMOTE_CAP = 40
+COPYABILITY_WINDOW_DAYS = 30
+COPYABILITY_TRAIN_DAYS = 14
+HOLD_FLOOR_S = 60
+HOLD_HARD_S = 30
+HOLD_SHARE_10_S = 10
+LOCKSTEP_S = 2
+LOCKSTEP_MIN = 3
+EARLY_AFTER_S = 120
+EARLY_BEFORE_S = 30
+EARLY_MIN_MINTS = 3
+EARLY_MIN_DAYS = 2
+TPD_MAX = 300
+CAREER_TRADES_MAX = 8000
+CAREER_TOKENS_MAX = 2000
+MIN_COPIES = 8
+EXIT_LAG_S = 5
+EXIT_CAP_MINUTES = 30
+BOT_TAGS = frozenset({"developer", "pool", "sandwich_bot", "wash_trader"})
+COPYABILITY_MODES = ("off", "propose", "apply")
 # Leading quintile of the rolling success window. DISCOVER_TOP_FRACTION overrides this.
 DEFAULT_TOP_FRACTION = 0.20
 # Outcomes older than this are outside the batch. DISCOVER_WINDOW_HOURS overrides it.
@@ -95,6 +122,23 @@ def run_mode():
     return "test" if test_enabled() else "cron"
 
 
+def copyability_promote_mode(value=None):
+    """DISCOVERY_COPYABILITY_PROMOTE: off (default), propose, or apply.
+
+    Unset, empty, and every other string are off, so a deploy that does not
+    set the flag keeps the legacy rank promote. apply is Maestro-approved
+    and is never the default.
+    """
+    if value is None:
+        value = os.getenv("DISCOVERY_COPYABILITY_PROMOTE")
+    if value is None:
+        return "off"
+    raw = str(value).strip().lower()
+    if raw in COPYABILITY_MODES:
+        return raw
+    return "off"
+
+
 def rescan_enabled(value=None):
     """True when ledgered ok/empty mints should be harvested again.
 
@@ -110,7 +154,7 @@ def window_hours(value=None):
     """How many hours of outcomes a run ranks. Default 10.
 
     DISCOVER_WINDOW_HOURS accepts 10 or 10h. Zero, negative, and non-numeric
-    values log a warning and use 10. The cron stays every 8 hours; the window
+    values log a warning and use 10. The cron is every 4 hours; the window
     is longer so a token that appears just after a run is still visible next time.
     """
     if value is None:
@@ -896,6 +940,7 @@ HARVEST_SQL = (
     "(wallet_address,name,source,is_active,wallet_tier,notes) "
     "SELECT wallet_address,'tracker','tracker_traders',false,'tier_4','harvest' "
     "FROM wallet_intel.v_repeat_winners "
+    "WHERE set_config('wallet_ops.is_active_source','harvest_insert',true) IS NOT NULL "
     "ON CONFLICT (wallet_address) DO UPDATE SET "
     "last_imported_at=now(),updated_at=now()"
 )
@@ -903,9 +948,401 @@ HARVEST_SQL = (
 PROMOTE_SQL = (
     "UPDATE public.tracked_wallets t SET is_active="
     "(t.wallet_address IN ("
-    "SELECT wallet_address FROM wallet_intel.v_repeat_winners "
-    f"ORDER BY n_won DESC,pnl_won DESC NULLS LAST LIMIT {int(PROMOTE_CAP)}"
-    ")),updated_at=now() WHERE t.source='tracker_traders'"
+    "SELECT p.wallet_address FROM wallet_intel.wallet_token_positions p "
+    "LEFT JOIN wallet_intel.v_wallet_score_7d g ON g.wallet_address = p.wallet_address "
+    "WHERE p.won IS TRUE "
+    "AND COALESCE(p.last_sell_at, p.first_buy_at) > now() - interval '30 days' "
+    "AND NOT EXISTS ("
+    "SELECT 1 FROM wallet_ops.tracked_wallet_cull_hold h "
+    "WHERE h.wallet_address = p.wallet_address AND h.released_at IS NULL"
+    ") "
+    "GROUP BY p.wallet_address, g.score_7d "
+    "ORDER BY (count(*)::numeric * COALESCE(g.score_7d, 1)) DESC, "
+    "sum(p.realized_usd) DESC NULLS LAST "
+    f"LIMIT {int(PROMOTE_CAP)}"
+    ")),updated_at=now() WHERE t.source='tracker_traders' "
+    "AND set_config('wallet_ops.is_active_source','discovery_rank',true) IS NOT NULL"
+)
+
+
+def _sql_num(value):
+    """Fixed decimal text for SQL literals. No exponent, no quotes."""
+    return format(Decimal(value), "f")
+
+
+# 10x cap on exit/entry, then 4% in, 4% out, and the fixed round-trip fee.
+_PNL_SQL = (
+    f"({_sql_num(REPLAY_SIZE_SOL)} * LEAST(ex.price_sol / en.price_sol, "
+    f"{_sql_num(REPLAY_MULT_CAP)}) * (1 - {_sql_num(REPLAY_SLIPPAGE)}) "
+    f"- {_sql_num(REPLAY_SIZE_SOL)} * (1 + {_sql_num(REPLAY_SLIPPAGE)}) "
+    f"- {_sql_num(REPLAY_FIXED_FEE_SOL)})"
+)
+_LAG_VALUES_SQL = ", ".join(f"({int(lag)})" for lag in REPLAY_LAGS)
+_BOT_TAGS_SQL = (
+    "ARRAY["
+    + ", ".join("'" + tag + "'" for tag in sorted(BOT_TAGS))
+    + "]::text[]"
+)
+
+# One audit row per candidate. Reads pumpfun_trades only. Does not update
+# tracked_wallets. %s placeholders: run_id uuid, mode text.
+COPYABILITY_SQL = f"""
+INSERT INTO wallet_ops.discovery_copyability_audit (
+  run_id, wallet_address, action, reject_reason,
+  median_hold_s, share_hold_lt30, share_hold_lt10, tpd,
+  early_mints, early_days, lockstep_peer, lockstep_n, tags,
+  n_copies_10, mean_pnl_10, sum_pnl_10,
+  n_copies_35, mean_pnl_35, sum_pnl_35, pnl_ex_top2_35,
+  train_mean_35, test_mean_35, rank,
+  was_active, would_be_active, held, pinned
+)
+WITH params AS (
+  SELECT %s::uuid AS run_id, %s::text AS mode
+),
+candidates AS MATERIALIZED (
+  SELECT t.wallet_address,
+         COALESCE(t.is_active, false) AS was_active,
+         t.source,
+         EXISTS (
+           SELECT 1 FROM wallet_ops.tracked_wallet_cull_hold h
+           WHERE h.wallet_address = t.wallet_address AND h.released_at IS NULL
+         ) AS held,
+         (t.source = 'copyability_pin') AS pinned
+  FROM public.tracked_wallets t
+  WHERE t.source = 'tracker_traders'
+     OR t.source = 'copyability_pin'
+     OR t.is_active IS TRUE
+     OR EXISTS (
+       SELECT 1 FROM wallet_ops.tracked_wallet_cull_hold h
+       WHERE h.wallet_address = t.wallet_address AND h.released_at IS NULL
+     )
+),
+buys AS (
+  SELECT t.wallet_address, t.mint, min(t.block_time) AS first_buy
+  FROM wallet_intel.pumpfun_trades t
+  JOIN candidates c ON c.wallet_address = t.wallet_address
+  WHERE t.side = 'buy'
+    AND t.block_time >= now() - interval '{COPYABILITY_WINDOW_DAYS} days'
+  GROUP BY t.wallet_address, t.mint
+),
+entries AS MATERIALIZED (
+  SELECT b.wallet_address, b.mint, b.first_buy, min(s.block_time) AS first_sell
+  FROM buys b
+  LEFT JOIN wallet_intel.pumpfun_trades s
+    ON s.wallet_address = b.wallet_address
+   AND s.mint = b.mint
+   AND s.side = 'sell'
+   AND s.block_time >= b.first_buy
+   AND s.block_time >= now() - interval '{COPYABILITY_WINDOW_DAYS} days'
+  GROUP BY b.wallet_address, b.mint, b.first_buy
+),
+holds AS (
+  SELECT wallet_address,
+         percentile_cont(0.5) WITHIN GROUP (
+           ORDER BY extract(epoch FROM (first_sell - first_buy))
+         ) AS median_hold_s,
+         avg((extract(epoch FROM (first_sell - first_buy)) < {HOLD_HARD_S})::int)::numeric
+           AS share_hold_lt30,
+         avg((extract(epoch FROM (first_sell - first_buy)) < {HOLD_SHARE_10_S})::int)::numeric
+           AS share_hold_lt10
+  FROM entries
+  WHERE first_sell IS NOT NULL AND first_sell >= first_buy
+  GROUP BY wallet_address
+),
+mint_first AS (
+  SELECT t.mint, min(t.block_time) AS first_trade
+  FROM wallet_intel.pumpfun_trades t
+  WHERE t.mint IN (SELECT mint FROM entries)
+  GROUP BY t.mint
+),
+early_hits AS (
+  SELECT DISTINCT e.wallet_address, e.mint,
+         (e.first_buy AT TIME ZONE 'UTC')::date AS utc_day
+  FROM entries e
+  LEFT JOIN mint_first mf ON mf.mint = e.mint
+  LEFT JOIN wallet_intel.telegram_call_outcomes o
+    ON o.token_address = e.mint
+   AND o.message_timestamp IS NOT NULL
+   AND e.first_buy >= o.message_timestamp - interval '{EARLY_BEFORE_S} seconds'
+   AND e.first_buy <= o.message_timestamp + interval '{EARLY_AFTER_S} seconds'
+  WHERE (
+    mf.first_trade IS NOT NULL
+    AND e.first_buy <= mf.first_trade + interval '{EARLY_AFTER_S} seconds'
+  ) OR o.token_address IS NOT NULL
+),
+early_counts AS (
+  SELECT wallet_address,
+         count(DISTINCT mint)::int AS early_mints,
+         count(DISTINCT utc_day)::int AS early_days
+  FROM early_hits
+  GROUP BY wallet_address
+),
+lockstep AS (
+  SELECT DISTINCT ON (pairs.wallet_address)
+         pairs.wallet_address, pairs.peer AS lockstep_peer, pairs.n AS lockstep_n
+  FROM (
+    SELECT e.wallet_address, o.wallet_address AS peer,
+           count(DISTINCT e.mint) AS n
+    FROM entries e
+    JOIN wallet_intel.pumpfun_trades o
+      ON o.mint = e.mint
+     AND o.side = 'buy'
+     AND o.wallet_address <> e.wallet_address
+     AND o.block_time >= e.first_buy - interval '{LOCKSTEP_S} seconds'
+     AND o.block_time <= e.first_buy + interval '{LOCKSTEP_S} seconds'
+    GROUP BY e.wallet_address, o.wallet_address
+    HAVING count(DISTINCT e.mint) >= {LOCKSTEP_MIN}
+  ) pairs
+  ORDER BY pairs.wallet_address, pairs.n DESC, pairs.peer
+),
+activity AS (
+  SELECT t.wallet_address,
+         count(*)::numeric / GREATEST(
+           1, count(DISTINCT date_trunc('day', t.block_time))
+         ) AS tpd
+  FROM wallet_intel.pumpfun_trades t
+  JOIN candidates c ON c.wallet_address = t.wallet_address
+  WHERE t.block_time >= now() - interval '{COPYABILITY_WINDOW_DAYS} days'
+  GROUP BY t.wallet_address
+),
+profile AS (
+  SELECT p.wallet_address,
+         max(p.career_trades) AS career_trades,
+         max(p.career_tokens) AS career_tokens,
+         sum(p.realized_usd) AS realized_usd,
+         bool_or(
+           COALESCE(p.identity_tags, ARRAY[]::text[]) && {_BOT_TAGS_SQL}
+         ) AS bot_tagged
+  FROM wallet_intel.wallet_token_positions p
+  JOIN candidates c ON c.wallet_address = p.wallet_address
+  GROUP BY p.wallet_address
+),
+tag_list AS (
+  SELECT p.wallet_address, array_agg(DISTINCT tag ORDER BY tag) AS tags
+  FROM wallet_intel.wallet_token_positions p
+  JOIN candidates c ON c.wallet_address = p.wallet_address
+  CROSS JOIN LATERAL unnest(COALESCE(p.identity_tags, ARRAY[]::text[])) AS tag
+  WHERE tag = ANY ({_BOT_TAGS_SQL})
+  GROUP BY p.wallet_address
+),
+copies AS (
+  -- 10x cap on exit/entry, then 4 percent each side and the 0.008 SOL fee.
+  SELECT e.wallet_address, e.mint, e.first_buy, step.lag_s,
+         {_PNL_SQL} AS pnl
+  FROM entries e
+  CROSS JOIN (VALUES {_LAG_VALUES_SQL}) AS step(lag_s)
+  JOIN LATERAL (
+    SELECT t.price_sol, t.block_time
+    FROM wallet_intel.pumpfun_trades t
+    WHERE t.mint = e.mint
+      AND t.price_sol > 0
+      AND t.block_time >= e.first_buy + (step.lag_s * interval '1 second')
+    ORDER BY t.block_time
+    LIMIT 1
+  ) en ON true
+  JOIN LATERAL (
+    SELECT t.price_sol
+    FROM wallet_intel.pumpfun_trades t
+    WHERE t.mint = e.mint
+      AND t.price_sol > 0
+      AND t.block_time >= LEAST(
+            COALESCE(
+              e.first_sell + interval '{EXIT_LAG_S} seconds',
+              en.block_time + interval '{EXIT_CAP_MINUTES} minutes'
+            ),
+            en.block_time + interval '{EXIT_CAP_MINUTES} minutes'
+          )
+    ORDER BY t.block_time
+    LIMIT 1
+  ) ex ON true
+  WHERE en.price_sol > 0 AND ex.price_sol > 0
+),
+agg AS (
+  SELECT wallet_address,
+         count(*) FILTER (WHERE lag_s = 10)::int AS n_copies_10,
+         avg(pnl) FILTER (WHERE lag_s = 10) AS mean_pnl_10,
+         sum(pnl) FILTER (WHERE lag_s = 10) AS sum_pnl_10,
+         count(*) FILTER (WHERE lag_s = 35)::int AS n_copies_35,
+         avg(pnl) FILTER (WHERE lag_s = 35) AS mean_pnl_35,
+         sum(pnl) FILTER (WHERE lag_s = 35) AS sum_pnl_35,
+         avg(pnl) FILTER (
+           WHERE lag_s = 35
+             AND first_buy < now() - interval '{COPYABILITY_TRAIN_DAYS} days'
+         ) AS train_mean_35,
+         avg(pnl) FILTER (
+           WHERE lag_s = 35
+             AND first_buy >= now() - interval '{COPYABILITY_TRAIN_DAYS} days'
+         ) AS test_mean_35
+  FROM copies
+  GROUP BY wallet_address
+),
+ex_top AS (
+  SELECT wallet_address, sum(pnl) FILTER (WHERE rn > 2) AS pnl_ex_top2_35
+  FROM (
+    SELECT wallet_address, pnl,
+           row_number() OVER (
+             PARTITION BY wallet_address ORDER BY pnl DESC, mint
+           ) AS rn
+    FROM copies
+    WHERE lag_s = 35
+  ) ranked_copies
+  GROUP BY wallet_address
+),
+gates AS (
+  SELECT c.wallet_address, c.was_active, c.source, c.held, c.pinned,
+         h.median_hold_s, h.share_hold_lt30, h.share_hold_lt10,
+         a.tpd,
+         COALESCE(ec.early_mints, 0) AS early_mints,
+         COALESCE(ec.early_days, 0) AS early_days,
+         l.lockstep_peer, l.lockstep_n,
+         COALESCE(tg.tags, ARRAY[]::text[]) AS tags,
+         COALESCE(g.n_copies_10, 0) AS n_copies_10,
+         g.mean_pnl_10, g.sum_pnl_10,
+         COALESCE(g.n_copies_35, 0) AS n_copies_35,
+         g.mean_pnl_35, g.sum_pnl_35,
+         x.pnl_ex_top2_35, g.train_mean_35, g.test_mean_35,
+         pr.realized_usd,
+         CASE
+           WHEN h.median_hold_s IS NULL OR h.median_hold_s < {HOLD_HARD_S}
+             THEN 'hold_lt_30'
+           WHEN NOT (h.median_hold_s >= {HOLD_FLOOR_S}) THEN 'hold_lt_60'
+           WHEN COALESCE(ec.early_mints, 0) < {EARLY_MIN_MINTS} THEN 'early_lt_3'
+           WHEN COALESCE(ec.early_days, 0) < {EARLY_MIN_DAYS} THEN 'early_days_lt_2'
+           WHEN COALESCE(l.lockstep_n, 0) >= {LOCKSTEP_MIN} THEN 'lockstep'
+           WHEN COALESCE(a.tpd, 0) > {TPD_MAX} THEN 'tpd_gt_300'
+           WHEN COALESCE(pr.bot_tagged, false) THEN 'identity_tag'
+           WHEN COALESCE(pr.career_trades, 0) >= {CAREER_TRADES_MAX} THEN 'career_trades'
+           WHEN COALESCE(pr.career_tokens, 0) >= {CAREER_TOKENS_MAX} THEN 'career_tokens'
+           WHEN COALESCE(g.n_copies_10, 0) < {MIN_COPIES}
+             OR COALESCE(g.n_copies_35, 0) < {MIN_COPIES} THEN 'n_copies_lt_8'
+           WHEN g.mean_pnl_10 IS NULL OR g.mean_pnl_35 IS NULL
+             OR g.mean_pnl_10 <= 0 OR g.mean_pnl_35 <= 0 THEN 'replay_nonpositive'
+           WHEN x.pnl_ex_top2_35 IS NULL OR x.pnl_ex_top2_35 <= 0 THEN 'top2_dominated'
+           WHEN g.train_mean_35 IS NULL OR g.test_mean_35 IS NULL
+             OR g.train_mean_35 <= 0 OR g.test_mean_35 <= 0 THEN 'walkforward_fail'
+           ELSE NULL
+         END AS reject_reason
+  FROM candidates c
+  LEFT JOIN holds h ON h.wallet_address = c.wallet_address
+  LEFT JOIN early_counts ec ON ec.wallet_address = c.wallet_address
+  LEFT JOIN lockstep l ON l.wallet_address = c.wallet_address
+  LEFT JOIN activity a ON a.wallet_address = c.wallet_address
+  LEFT JOIN profile pr ON pr.wallet_address = c.wallet_address
+  LEFT JOIN tag_list tg ON tg.wallet_address = c.wallet_address
+  LEFT JOIN agg g ON g.wallet_address = c.wallet_address
+  LEFT JOIN ex_top x ON x.wallet_address = c.wallet_address
+),
+ranked AS (
+  SELECT gates.*,
+         (gates.reject_reason IS NULL) AS eligible,
+         CASE WHEN gates.reject_reason IS NULL THEN
+           row_number() OVER (
+             ORDER BY (gates.reject_reason IS NULL) DESC,
+                      gates.mean_pnl_35 DESC NULLS LAST,
+                      gates.mean_pnl_10 DESC NULLS LAST,
+                      gates.realized_usd DESC NULLS LAST,
+                      gates.wallet_address
+           )
+         END AS rank
+  FROM gates
+)
+SELECT params.run_id,
+       r.wallet_address,
+       CASE
+         WHEN r.source <> 'tracker_traders' OR r.pinned THEN 'keep'
+         WHEN params.mode = 'propose'
+           AND (r.eligible AND r.rank <= {int(COPYABILITY_PROMOTE_CAP)}
+                AND NOT r.held) IS DISTINCT FROM r.was_active THEN 'propose'
+         WHEN params.mode = 'apply'
+           AND r.eligible AND r.rank <= {int(COPYABILITY_PROMOTE_CAP)}
+           AND NOT r.held AND NOT r.was_active THEN 'promote'
+         WHEN params.mode = 'apply' AND r.was_active AND NOT (
+           r.eligible AND r.rank <= {int(COPYABILITY_PROMOTE_CAP)} AND NOT r.held
+         ) THEN 'demote'
+         WHEN r.was_active AND r.eligible AND r.rank <= {int(COPYABILITY_PROMOTE_CAP)}
+           AND NOT r.held THEN 'keep'
+         WHEN r.reject_reason IS NOT NULL THEN 'reject'
+         ELSE 'keep'
+       END AS action,
+       r.reject_reason,
+       r.median_hold_s, r.share_hold_lt30, r.share_hold_lt10, r.tpd,
+       r.early_mints, r.early_days, r.lockstep_peer, r.lockstep_n, r.tags,
+       r.n_copies_10, r.mean_pnl_10, r.sum_pnl_10,
+       r.n_copies_35, r.mean_pnl_35, r.sum_pnl_35, r.pnl_ex_top2_35,
+       r.train_mean_35, r.test_mean_35, r.rank,
+       r.was_active,
+       COALESCE(
+         r.eligible AND r.rank <= {int(COPYABILITY_PROMOTE_CAP)}
+         AND NOT r.held AND r.source = 'tracker_traders' AND NOT r.pinned,
+         false
+       ) AS would_be_active,
+       r.held,
+       r.pinned
+FROM ranked r
+CROSS JOIN params
+"""
+
+COPYABILITY_SUMMARY_SQL = """
+SELECT count(*)::int,
+       count(*) FILTER (WHERE rank IS NOT NULL)::int,
+       count(*) FILTER (
+         WHERE would_be_active IS TRUE AND was_active IS NOT TRUE
+       )::int,
+       count(*) FILTER (
+         WHERE action IN ('propose', 'demote')
+           AND was_active IS TRUE
+           AND would_be_active IS NOT TRUE
+       )::int
+FROM wallet_ops.discovery_copyability_audit
+WHERE run_id = %s::uuid
+"""
+
+# Fills only the two timestamp columns, and only where they are still null.
+# Ran from apply mode. Propose skips it so the legacy 30-day promote, which
+# reads these columns, cannot widen before Maestro approves apply.
+BACKFILL_POSITION_TIMESTAMPS_SQL = f"""
+UPDATE wallet_intel.wallet_token_positions p
+SET first_buy_at = COALESCE(p.first_buy_at, e.first_buy),
+    last_sell_at = COALESCE(p.last_sell_at, e.first_sell)
+FROM (
+  SELECT b.wallet_address, b.mint, b.first_buy, min(s.block_time) AS first_sell
+  FROM (
+    SELECT t.wallet_address, t.mint, min(t.block_time) AS first_buy
+    FROM wallet_intel.pumpfun_trades t
+    WHERE t.side = 'buy'
+      AND t.block_time >= now() - interval '{COPYABILITY_WINDOW_DAYS} days'
+      AND t.wallet_address IN (
+        SELECT tw.wallet_address FROM public.tracked_wallets tw
+        WHERE tw.source = 'tracker_traders'
+           OR tw.source = 'copyability_pin'
+           OR tw.is_active IS TRUE
+      )
+    GROUP BY t.wallet_address, t.mint
+  ) b
+  LEFT JOIN wallet_intel.pumpfun_trades s
+    ON s.wallet_address = b.wallet_address
+   AND s.mint = b.mint
+   AND s.side = 'sell'
+   AND s.block_time >= b.first_buy
+   AND s.block_time >= now() - interval '{COPYABILITY_WINDOW_DAYS} days'
+  GROUP BY b.wallet_address, b.mint, b.first_buy
+) e
+WHERE p.wallet_address = e.wallet_address
+  AND p.token_address = e.mint
+  AND (p.first_buy_at IS NULL OR p.last_sell_at IS NULL)
+"""
+
+PROMOTE_COPYABILITY_SQL = (
+    "UPDATE public.tracked_wallets t SET is_active=("
+    "t.wallet_address IN ("
+    "SELECT a.wallet_address FROM wallet_ops.discovery_copyability_audit a "
+    "WHERE a.run_id = %s::uuid AND a.would_be_active IS TRUE "
+    f"AND a.rank <= {int(COPYABILITY_PROMOTE_CAP)}"
+    ") AND NOT EXISTS ("
+    "SELECT 1 FROM wallet_ops.tracked_wallet_cull_hold h "
+    "WHERE h.wallet_address = t.wallet_address AND h.released_at IS NULL"
+    ")),updated_at=now() WHERE t.source='tracker_traders' "
+    "AND set_config('wallet_ops.is_active_source','discovery_rank',true) IS NOT NULL"
 )
 
 
@@ -1151,12 +1588,389 @@ def select_mints(cur, mint_override, fraction, rescan, sleep=None, now=None):
     return chosen, len(ranked)
 
 
-def sync_tracked_wallets(conn, cur, sleep=None):
-    """Insert tracker winners inactive, then apply the existing promote cap.
+def replay_pnl_sol(entry_px, exit_px):
+    """Paper copy pnl. size * min(exit/entry, cap) * (1-slip) - size*(1+slip) - fee."""
+    if entry_px is None or exit_px is None:
+        return None
+    entry = Decimal(str(entry_px))
+    exit_price = Decimal(str(exit_px))
+    if entry <= 0 or exit_price <= 0:
+        return None
+    multiple = exit_price / entry
+    if multiple > REPLAY_MULT_CAP:
+        multiple = REPLAY_MULT_CAP
+    return (
+        REPLAY_SIZE_SOL * multiple * (Decimal(1) - REPLAY_SLIPPAGE)
+        - REPLAY_SIZE_SOL * (Decimal(1) + REPLAY_SLIPPAGE)
+        - REPLAY_FIXED_FEE_SOL
+    )
 
-    is_active stays false on insert. The promote update only turns on wallets
-    that already qualify inside v_repeat_winners, capped at PROMOTE_CAP.
-    A larger mint batch does not loosen that rule.
+
+def _first_print(prints, at_or_after):
+    found_at = None
+    found_px = None
+    for stamp, price in prints:
+        if stamp < at_or_after or price is None:
+            continue
+        px = Decimal(str(price))
+        if px <= 0:
+            continue
+        if found_at is None or stamp < found_at:
+            found_at = stamp
+            found_px = px
+    if found_at is None:
+        return None
+    return found_at, found_px
+
+
+def replay_from_prints(prints, first_buy, first_sell, lag_s):
+    """Entry is the first print at or after first_buy + lag. Exit is the first
+    print at or after the sell mark, and never later than 30 minutes after entry.
+    No sell marks the copy at 30 minutes.
+    """
+    entry = _first_print(prints, first_buy + timedelta(seconds=int(lag_s)))
+    if entry is None:
+        return None
+    entry_at, entry_px = entry
+    cap_at = entry_at + timedelta(minutes=EXIT_CAP_MINUTES)
+    if first_sell is None:
+        target = cap_at
+    else:
+        sell_at = first_sell + timedelta(seconds=EXIT_LAG_S)
+        target = sell_at if sell_at < cap_at else cap_at
+    exit_print = _first_print(prints, target)
+    if exit_print is None:
+        return None
+    return replay_pnl_sol(entry_px, exit_print[1])
+
+
+def _median_decimal(values):
+    ordered = sorted(Decimal(value) for value in values)
+    count = len(ordered)
+    if count == 0:
+        return None
+    mid = count // 2
+    if count % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / Decimal(2)
+
+
+def _mean_decimal(values):
+    if not values:
+        return None
+    return sum((Decimal(value) for value in values), Decimal(0)) / Decimal(len(values))
+
+
+def copyability_reject_reason(
+    *,
+    median_hold_s,
+    early_mints,
+    early_days,
+    lockstep_n,
+    tpd,
+    tags,
+    career_trades,
+    career_tokens,
+    n_copies_10,
+    n_copies_35,
+    mean_pnl_10,
+    mean_pnl_35,
+    pnl_ex_top2_35,
+    train_mean_35,
+    test_mean_35,
+):
+    """First failing gate. None means the wallet is eligible."""
+    if median_hold_s is None or median_hold_s < HOLD_HARD_S:
+        return "hold_lt_30"
+    if median_hold_s < HOLD_FLOOR_S:
+        return "hold_lt_60"
+    if early_mints < EARLY_MIN_MINTS:
+        return "early_lt_3"
+    if early_days < EARLY_MIN_DAYS:
+        return "early_days_lt_2"
+    if lockstep_n is not None and lockstep_n >= LOCKSTEP_MIN:
+        return "lockstep"
+    if tpd is not None and tpd > TPD_MAX:
+        return "tpd_gt_300"
+    if tags and BOT_TAGS.intersection(tags):
+        return "identity_tag"
+    if career_trades is not None and career_trades >= CAREER_TRADES_MAX:
+        return "career_trades"
+    if career_tokens is not None and career_tokens >= CAREER_TOKENS_MAX:
+        return "career_tokens"
+    if (n_copies_10 or 0) < MIN_COPIES or (n_copies_35 or 0) < MIN_COPIES:
+        return "n_copies_lt_8"
+    if (
+        mean_pnl_10 is None or mean_pnl_35 is None
+        or mean_pnl_10 <= 0 or mean_pnl_35 <= 0
+    ):
+        return "replay_nonpositive"
+    if pnl_ex_top2_35 is None or pnl_ex_top2_35 <= 0:
+        return "top2_dominated"
+    if (
+        train_mean_35 is None or test_mean_35 is None
+        or train_mean_35 <= 0 or test_mean_35 <= 0
+    ):
+        return "walkforward_fail"
+    return None
+
+
+def score_copyability_tape(entries, prints, now, profiles=None):
+    """Pure-Python mirror of the copyability gates. No database.
+
+    entries are dicts: wallet, mint, first_buy, first_sell, optional mention_ts.
+    prints maps mint to (block_time, price_sol) pairs. profiles maps wallet to
+    tpd, tags, career_trades, career_tokens, realized_usd, was_active, held,
+    pinned, and source.
+    """
+    profiles = profiles or {}
+    window_start = now - timedelta(days=COPYABILITY_WINDOW_DAYS)
+    train_cut = now - timedelta(days=COPYABILITY_TRAIN_DAYS)
+    kept = []
+    for entry in entries:
+        first_buy = entry["first_buy"]
+        if first_buy < window_start or first_buy > now:
+            continue
+        kept.append(entry)
+
+    mint_first = {}
+    for mint, series in prints.items():
+        if series:
+            mint_first[mint] = min(stamp for stamp, _price in series)
+    for entry in kept:
+        opened = mint_first.get(entry["mint"])
+        if opened is None or entry["first_buy"] < opened:
+            mint_first[entry["mint"]] = entry["first_buy"]
+
+    by_wallet = {}
+    for entry in kept:
+        by_wallet.setdefault(entry["wallet"], []).append(entry)
+
+    lock_counts = {}
+    for left, left_entries in by_wallet.items():
+        for right, right_entries in by_wallet.items():
+            if left == right:
+                continue
+            shared = 0
+            for one in left_entries:
+                for other in right_entries:
+                    if one["mint"] != other["mint"]:
+                        continue
+                    delta = abs((one["first_buy"] - other["first_buy"]).total_seconds())
+                    if delta <= LOCKSTEP_S:
+                        shared += 1
+                        break
+            if shared:
+                lock_counts.setdefault(left, []).append((shared, right))
+
+    results = {}
+    for wallet, wallet_entries in by_wallet.items():
+        profile = profiles.get(wallet, {})
+        holds = []
+        for entry in wallet_entries:
+            sell = entry.get("first_sell")
+            if sell is not None and sell >= entry["first_buy"]:
+                holds.append(Decimal(str((sell - entry["first_buy"]).total_seconds())))
+        early_mints = set()
+        early_days = set()
+        for entry in wallet_entries:
+            first_buy = entry["first_buy"]
+            opened = mint_first.get(entry["mint"])
+            mention = entry.get("mention_ts")
+            is_early = (
+                opened is not None
+                and first_buy <= opened + timedelta(seconds=EARLY_AFTER_S)
+            )
+            if mention is not None and (
+                mention - timedelta(seconds=EARLY_BEFORE_S)
+                <= first_buy
+                <= mention + timedelta(seconds=EARLY_AFTER_S)
+            ):
+                is_early = True
+            if is_early:
+                early_mints.add(entry["mint"])
+                early_days.add(first_buy.astimezone(timezone.utc).date())
+        peers = lock_counts.get(wallet, [])
+        lockstep_n = 0
+        lockstep_peer = None
+        if peers:
+            lockstep_n, lockstep_peer = max(peers, key=lambda item: (item[0], item[1]))
+        copies = {lag: [] for lag in REPLAY_LAGS}
+        for entry in wallet_entries:
+            series = list(prints.get(entry["mint"], ()))
+            for lag in REPLAY_LAGS:
+                pnl = replay_from_prints(
+                    series, entry["first_buy"], entry.get("first_sell"), lag,
+                )
+                if pnl is None:
+                    continue
+                window = "train" if entry["first_buy"] < train_cut else "test"
+                copies[lag].append((pnl, window))
+        lag_10 = copies[10]
+        lag_35 = copies[35]
+        pnls_10 = [pnl for pnl, _window in lag_10]
+        pnls_35 = [pnl for pnl, _window in lag_35]
+        ex_top = None
+        if len(pnls_35) > 2:
+            ordered = sorted(pnls_35, reverse=True)
+            ex_top = sum(ordered[2:], Decimal(0))
+        train_pnls = [pnl for pnl, window in lag_35 if window == "train"]
+        test_pnls = [pnl for pnl, window in lag_35 if window == "test"]
+        tags = profile.get("tags") or ()
+        reason = copyability_reject_reason(
+            median_hold_s=_median_decimal(holds),
+            early_mints=len(early_mints),
+            early_days=len(early_days),
+            lockstep_n=lockstep_n,
+            tpd=profile.get("tpd", 0),
+            tags=tags,
+            career_trades=profile.get("career_trades", 0),
+            career_tokens=profile.get("career_tokens", 0),
+            n_copies_10=len(pnls_10),
+            n_copies_35=len(pnls_35),
+            mean_pnl_10=_mean_decimal(pnls_10),
+            mean_pnl_35=_mean_decimal(pnls_35),
+            pnl_ex_top2_35=ex_top,
+            train_mean_35=_mean_decimal(train_pnls),
+            test_mean_35=_mean_decimal(test_pnls),
+        )
+        source = profile.get("source", "tracker_traders")
+        pinned = bool(profile.get("pinned", False)) or source == "copyability_pin"
+        results[wallet] = {
+            "reject_reason": reason,
+            "eligible": reason is None,
+            "median_hold_s": _median_decimal(holds),
+            "early_mints": len(early_mints),
+            "early_days": len(early_days),
+            "lockstep_n": lockstep_n,
+            "lockstep_peer": lockstep_peer if lockstep_n >= LOCKSTEP_MIN else None,
+            "n_copies_10": len(pnls_10),
+            "mean_pnl_10": _mean_decimal(pnls_10),
+            "n_copies_35": len(pnls_35),
+            "mean_pnl_35": _mean_decimal(pnls_35),
+            "pnl_ex_top2_35": ex_top,
+            "train_mean_35": _mean_decimal(train_pnls),
+            "test_mean_35": _mean_decimal(test_pnls),
+            "realized_usd": Decimal(str(profile.get("realized_usd", 0) or 0)),
+            "was_active": bool(profile.get("was_active", False)),
+            "held": bool(profile.get("held", False)),
+            "pinned": pinned,
+            "source": source,
+        }
+
+    eligible = [wallet for wallet, row in results.items() if row["eligible"]]
+    eligible.sort(
+        key=lambda wallet: (
+            -results[wallet]["mean_pnl_35"],
+            -results[wallet]["mean_pnl_10"],
+            -results[wallet]["realized_usd"],
+            wallet,
+        )
+    )
+    for index, wallet in enumerate(eligible, start=1):
+        row = results[wallet]
+        row["rank"] = index
+        row["would_be_active"] = (
+            index <= COPYABILITY_PROMOTE_CAP
+            and not row["held"]
+            and row["source"] == "tracker_traders"
+            and not row["pinned"]
+        )
+    for row in results.values():
+        if "rank" not in row:
+            row["rank"] = None
+            row["would_be_active"] = False
+    return results
+
+
+def _summary_counts(row):
+    if not row:
+        return 0, 0, 0, 0
+    values = []
+    for value in list(row)[:4]:
+        values.append(0 if value is None else int(value))
+    while len(values) < 4:
+        values.append(0)
+    return values[0], values[1], values[2], values[3]
+
+
+def _log_copyability_summary(summary):
+    log.info(
+        "copyability summary run_id=%s candidates=%s eligible=%s "
+        "would_promote=%s would_demote=%s mode=%s",
+        summary["run_id"],
+        summary["candidates"],
+        summary["eligible"],
+        summary["would_promote"],
+        summary["would_demote"],
+        summary["mode"],
+    )
+
+
+def score_copyability(conn, cur, mode, backfill=False, sleep=None):
+    """Write one discovery_copyability_audit row per candidate.
+
+    backfill is only for apply. Filling first_buy_at/last_sell_at in propose
+    mode would unfreeze the legacy 30-day promote and change is_active.
+    The UPDATE writes those two columns and nothing else.
+    """
+    if getattr(conn, "closed", 0):
+        raise FatalLedger("connection closed")
+    run_id = str(uuid.uuid4())
+    if backfill:
+        def _fill():
+            cur.execute(BACKFILL_POSITION_TIMESTAMPS_SQL)
+            return cur.rowcount
+
+        filled = retry_call(_fill, sleep=sleep, label="copyability backfill")
+        log.info("copyability backfill rows=%s", filled)
+
+    def _score():
+        cur.execute(COPYABILITY_SQL, (run_id, mode))
+        return cur.rowcount
+
+    retry_call(_score, sleep=sleep, label="copyability score")
+
+    def _summary():
+        cur.execute(COPYABILITY_SUMMARY_SQL, (run_id,))
+        return cur.fetchone()
+
+    row = retry_call(_summary, sleep=sleep, label="copyability summary")
+    candidates, eligible, would_promote, would_demote = _summary_counts(row)
+    summary = {
+        "run_id": run_id,
+        "candidates": candidates,
+        "eligible": eligible,
+        "would_promote": would_promote,
+        "would_demote": would_demote,
+        "mode": mode,
+    }
+    _log_copyability_summary(summary)
+    return summary
+
+
+def _legacy_promote(cur, sleep):
+    def _promote():
+        cur.execute(PROMOTE_SQL)
+        return cur.rowcount
+
+    promoted = retry_call(_promote, sleep=sleep, label="promote tracked_wallets")
+    log.info(
+        "promote summary cap=%s rows_updated=%s source=tracker_traders",
+        PROMOTE_CAP, promoted,
+    )
+    return promoted
+
+
+def sync_tracked_wallets(conn, cur, sleep=None):
+    """Insert tracker winners inactive, then promote.
+
+    off (the default) is harvest plus the legacy rank promote. propose still
+    runs that promote, then writes the copyability audit without a second
+    is_active update. apply skips the rank promote and sets is_active from
+    the audit. Both updates keep source='tracker_traders', so a
+    copyability_pin row is never touched, and a wallet in an open cull hold
+    is never turned on.
     """
     try:
         def _harvest():
@@ -1169,17 +1983,51 @@ def sync_tracked_wallets(conn, cur, sleep=None):
             "harvest summary rows=%s source=tracker_traders",
             harvested,
         )
+        mode = copyability_promote_mode()
+        if mode == "off":
+            _log_copyability_summary({
+                "run_id": "-",
+                "candidates": 0,
+                "eligible": 0,
+                "would_promote": 0,
+                "would_demote": 0,
+                "mode": "off",
+            })
+            _legacy_promote(cur, sleep)
+            conn.commit()
+            return 0
+        if mode == "propose":
+            _legacy_promote(cur, sleep)
+            conn.commit()
+            score_copyability(conn, cur, mode="propose", backfill=False, sleep=sleep)
+            conn.commit()
+            return 0
+        if mode == "apply":
+            summary = score_copyability(
+                conn, cur, mode="apply", backfill=True, sleep=sleep,
+            )
+            conn.commit()
+            if summary["candidates"] <= 0:
+                log.error(
+                    "copyability apply skipped reason=no_candidates run_id=%s",
+                    summary["run_id"],
+                )
+                return 0
 
-        def _promote():
-            cur.execute(PROMOTE_SQL)
-            return cur.rowcount
+            def _apply():
+                cur.execute(PROMOTE_COPYABILITY_SQL, (summary["run_id"],))
+                return cur.rowcount
 
-        promoted = retry_call(_promote, sleep=sleep, label="promote tracked_wallets")
+            updated = retry_call(_apply, sleep=sleep, label="copyability promote")
+            conn.commit()
+            log.info(
+                "promote summary cap=%s rows_updated=%s source=tracker_traders mode=apply",
+                COPYABILITY_PROMOTE_CAP, updated,
+            )
+            return 0
+        log.error("copyability mode unknown value=%s; using legacy promote", mode)
+        _legacy_promote(cur, sleep)
         conn.commit()
-        log.info(
-            "promote summary cap=%s rows_updated=%s source=tracker_traders",
-            PROMOTE_CAP, promoted,
-        )
         return 0
     except Exception as exc:
         log.error(

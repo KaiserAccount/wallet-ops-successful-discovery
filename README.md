@@ -1,5 +1,8 @@
-# wallet-ops-discover
-NINETY PAPER Successful Wallet Discovery — Solana Tracker mint→trader harvest for Wallet Ops Core.
+# Successful Wallet Discovery
+
+**Service name:** Successful Wallet Discovery
+
+NINETY PAPER harvest of Solana Tracker mint traders for Wallet Ops Core.
 
 Paper only. `python connect_matrix.py` (or `MATRIX_RUN=1 python discover.py`) finds a working Supabase login. See RAILWAY.md.
 
@@ -7,11 +10,12 @@ Paper only. `python connect_matrix.py` (or `MATRIX_RUN=1 python discover.py`) fi
 
 `python discover.py` harvests the top 20% of distinct tokens whose outcomes are within the last 10 hours, then exits. It does not trade.
 
-- **Cron** (Railway schedule `0 */8 * * *`, restart NEVER): leave `DISCOVER_TEST` unset. `DISCOVER_SMOKE` is not required and no longer skips the run.
+- **Cron** (Railway schedule `0 */4 * * *` (every 4h UTC since 2026-10-26, was hourly; saves Solana Tracker credits), restart NEVER): leave `DISCOVER_TEST` unset. `DISCOVER_SMOKE` is not required and no longer skips the run.
 - **One-shot test:** set `DISCOVER_TEST` to `1`, `true`, or `yes`, then redeploy. The log says `mode=test` and `ONE-SHOT TEST`. `DISCOVER_SMOKE` is a deprecated alias of that switch (same truthy values, test label only).
 - **Batch size:** `DISCOVER_TOP_FRACTION` (default `0.20`). `1` harvests the whole ranked window. `20` and `20%` mean the same quintile.
-- **Window:** `DISCOVER_WINDOW_HOURS` (default `10`). Only outcomes newer than that many hours are ranked. The Railway cron stays `0 */8 * * *`.
+- **Window:** `DISCOVER_WINDOW_HOURS` (default `10`). Only outcomes newer than that many hours are ranked. The Railway cron runs every 4 hours (`0 */4 * * *`).
 - **Rescan:** `DISCOVER_RESCAN=1` harvests mints already ledgered `ok` or `empty`. Unset skips those. A ledger row with `status=error` stays eligible either way.
+- **Copyability promote:** `DISCOVERY_COPYABILITY_PROMOTE` is `off` (unset), `propose`, or `apply`. Unset keeps the legacy rank promote and does not write the audit table. `propose` still runs that promote, then scores our tape into `wallet_ops.discovery_copyability_audit` without a second `is_active` update. `apply` is off unless Maestro sets it: the rank promote is skipped and `source='tracker_traders'` is set from the replay, capped at 40. `source='copyability_pin'` is never updated. An open cull hold is never turned on.
 
 ## Top 20%
 
@@ -21,7 +25,15 @@ The ranked set is Solana success rows in `wallet_intel.telegram_call_outcomes` w
 
 **Top 20%** is `ceil(N × fraction)` of that distinct list (at least 1 when N ≥ 1), default fraction `0.20`. Mints whose `wallet_intel.token_trader_scans.status` is `ok` or `empty` are dropped unless `DISCOVER_RESCAN` is set. `error` is not a completed scan.
 
-`roi_multiple` is the ranking this job already used (`ORDER BY roi_multiple DESC`, previously `LIMIT 1`). Solana Tracker realized PnL sorts traders inside a mint after the mint is chosen. Tracker `/tokens/volume` and `/tokens/trending` also carry liquidity, but they are a different universe (about 100 market leaders), not this success book. `wallet_intel.v_repeat_winners` ranks wallets for the promote cap. It does not choose mints, and new `tracker_traders` rows are still inserted with `is_active=false` until that existing cap says otherwise.
+`roi_multiple` is the ranking this job already used (`ORDER BY roi_multiple DESC`, previously `LIMIT 1`). Solana Tracker realized PnL sorts traders inside a mint after the mint is chosen. Tracker `/tokens/volume` and `/tokens/trending` also carry liquidity, but they are a different universe (about 100 market leaders), not this success book. Mint rank and wallet rank are separate. `wallet_intel.v_repeat_winners` only supplies the harvest insert: new `source='tracker_traders'` rows go in with `is_active=false`. It does not choose mints and it does not decide who is active.
+
+The rank promote then sets `is_active` for `source='tracker_traders'` only. A wallet qualifies when `won` is true, `COALESCE(last_sell_at, first_buy_at)` is inside the last 30 days, and it has no open row in `wallet_ops.tracked_wallet_cull_hold`. Order is `count(*) * COALESCE(score_7d, 1)` from `wallet_intel.v_wallet_score_7d`, then `sum(realized_usd)`. The cap is 100. A larger mint batch does not raise it.
+
+`DISCOVERY_COPYABILITY_PROMOTE` chooses whether that rank runs:
+
+- **off** (unset, empty, or any other value): run the rank promote. Do not write `wallet_ops.discovery_copyability_audit`.
+- **propose:** run the rank promote, then score the tape and insert the audit. Do not update `is_active` a second time.
+- **apply:** skip the rank promote. Set `is_active` from the audit (`eligible` and `rank <= 40`) for `source='tracker_traders'` only. This is the only mode that changes active wallets from the copyability score. `source='copyability_pin'` is never updated. An open cull hold is never turned on.
 
 `--mint` / `DISCOVER_MINT` still harvests one mint and still skips it when the ledger is `ok` or `empty`, unless `DISCOVER_RESCAN` is set.
 

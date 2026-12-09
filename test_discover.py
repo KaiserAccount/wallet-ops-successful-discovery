@@ -3,6 +3,7 @@ import logging
 import os
 import sys
 import unittest
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest import mock
@@ -20,6 +21,7 @@ def _clear_run_flags():
         "DISCOVER_RESCAN",
         "DISCOVER_TOP_FRACTION",
         "DISCOVER_WINDOW_HOURS",
+        "DISCOVERY_COPYABILITY_PROMOTE",
         "MATRIX_RUN",
     ):
         os.environ.pop(name, None)
@@ -430,6 +432,22 @@ class QuintileAndIsolationTest(unittest.TestCase):
         self.assertNotIn("LIMIT", discover.RANKED_MINTS_SQL)
         self.assertIn("'tracker_traders',false,", discover.HARVEST_SQL.replace(" ", ""))
         self.assertIn("LIMIT 100", discover.PROMOTE_SQL)
+        self.assertIn("tracked_wallet_cull_hold", discover.PROMOTE_SQL)
+        self.assertIn("interval '30 days'", discover.PROMOTE_SQL)
+        self.assertIn("v_wallet_score_7d", discover.PROMOTE_SQL)
+        self.assertNotIn("ORDER BY n_won", discover.PROMOTE_SQL)
+        self.assertIn("harvest_insert", discover.HARVEST_SQL)
+        self.assertIn("discovery_rank", discover.PROMOTE_SQL)
+        # wallet_ops keeps this next to the other ops migrations. This
+        # service repo is the discover root, so the same file lives under
+        # migrations/ and is not applied by the image.
+        audit = (
+            Path(__file__).resolve().parent
+            / "migrations/20261204151000_active_audit_reason.sql"
+        ).read_text()
+        for name in ("discovery_rank", "cull_hold", "harvest_insert", "manual"):
+            self.assertIn(name, audit)
+        self.assertNotIn("'tracked_wallets'", audit)
 
     def test_bad_wallet_is_skipped_and_the_good_wallet_remains(self):
         traders = [
@@ -848,6 +866,238 @@ class ConnectModeTest(unittest.TestCase):
                         self.assertEqual(discover.main([]), 0)
         run_matrix.assert_called_once()
         run_harvest.assert_not_called()
+
+
+class CopyabilityPromoteTest(unittest.TestCase):
+    def test_flag_unset_and_garbage_are_off(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DISCOVERY_COPYABILITY_PROMOTE", None)
+            self.assertEqual(discover.copyability_promote_mode(), "off")
+            self.assertEqual(discover.copyability_promote_mode(None), "off")
+        for value in ("", "  ", "0", "1", "true", "off", "no", "garbage", "apply-now"):
+            self.assertEqual(discover.copyability_promote_mode(value), "off", value)
+        self.assertEqual(discover.copyability_promote_mode("propose"), "propose")
+        self.assertEqual(discover.copyability_promote_mode(" PROPOSE "), "propose")
+        self.assertEqual(discover.copyability_promote_mode("apply"), "apply")
+        self.assertEqual(discover.copyability_promote_mode("APPLY"), "apply")
+
+    def test_mode_off_is_harvest_then_legacy_promote(self):
+        cursor = _Cursor([])
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DISCOVERY_COPYABILITY_PROMOTE", None)
+            with self.assertLogs("discover", level="INFO") as captured:
+                self.assertEqual(discover.sync_tracked_wallets(_Conn(cursor), cursor), 0)
+        self.assertEqual(cursor.calls, [discover.HARVEST_SQL, discover.PROMOTE_SQL])
+        blob = "\n".join(captured.output)
+        self.assertIn(
+            "copyability summary run_id=- candidates=0 eligible=0 "
+            "would_promote=0 would_demote=0 mode=off",
+            blob,
+        )
+        self.assertNotIn("discovery_copyability_audit", blob)
+        joined = "\n".join(cursor.calls)
+        self.assertNotIn("discovery_copyability_audit", joined)
+
+    def test_garbage_flag_matches_off(self):
+        cursor = _Cursor([])
+        with mock.patch.dict(os.environ, {"DISCOVERY_COPYABILITY_PROMOTE": "nope"}):
+            self.assertEqual(discover.sync_tracked_wallets(_Conn(cursor), cursor), 0)
+        self.assertEqual(cursor.calls, [discover.HARVEST_SQL, discover.PROMOTE_SQL])
+
+    def test_propose_keeps_legacy_promote_and_only_inserts_the_audit(self):
+        cursor = _Cursor([])
+        with mock.patch.dict(os.environ, {"DISCOVERY_COPYABILITY_PROMOTE": "propose"}):
+            with self.assertLogs("discover", level="INFO") as captured:
+                self.assertEqual(discover.sync_tracked_wallets(_Conn(cursor), cursor), 0)
+        self.assertEqual(
+            cursor.calls,
+            [
+                discover.HARVEST_SQL,
+                discover.PROMOTE_SQL,
+                discover.COPYABILITY_SQL,
+                discover.COPYABILITY_SUMMARY_SQL,
+            ],
+        )
+        tracked_updates = [
+            sql for sql in cursor.calls if "UPDATE public.tracked_wallets" in sql
+        ]
+        self.assertEqual(tracked_updates, [discover.PROMOTE_SQL])
+        self.assertNotIn("UPDATE public.tracked_wallets", discover.COPYABILITY_SQL)
+        self.assertNotIn(discover.BACKFILL_POSITION_TIMESTAMPS_SQL, cursor.calls)
+        self.assertIn("mode=propose", "\n".join(captured.output))
+
+    def test_apply_update_shape_and_call_order(self):
+        sql = discover.PROMOTE_COPYABILITY_SQL
+        self.assertIn("t.source='tracker_traders'", sql)
+        self.assertIn("tracked_wallet_cull_hold", sql)
+        self.assertIn("set_config('wallet_ops.is_active_source','discovery_rank',true)", sql)
+        self.assertIn(f"rank <= {discover.COPYABILITY_PROMOTE_CAP}", sql)
+        self.assertNotIn("copyability_pin", sql)
+        cursor = _Cursor([(9, 4, 2, 1)])
+        with mock.patch.dict(os.environ, {"DISCOVERY_COPYABILITY_PROMOTE": "apply"}):
+            self.assertEqual(discover.sync_tracked_wallets(_Conn(cursor), cursor), 0)
+        self.assertEqual(
+            cursor.calls,
+            [
+                discover.HARVEST_SQL,
+                discover.BACKFILL_POSITION_TIMESTAMPS_SQL,
+                discover.COPYABILITY_SQL,
+                discover.COPYABILITY_SUMMARY_SQL,
+                discover.PROMOTE_COPYABILITY_SQL,
+            ],
+        )
+        self.assertNotIn(discover.PROMOTE_SQL, cursor.calls)
+
+    def test_apply_with_no_candidates_does_not_update_tracked_wallets(self):
+        cursor = _Cursor([(0, 0, 0, 0)])
+        with mock.patch.dict(os.environ, {"DISCOVERY_COPYABILITY_PROMOTE": "apply"}):
+            with self.assertLogs("discover", level="INFO") as captured:
+                self.assertEqual(discover.sync_tracked_wallets(_Conn(cursor), cursor), 0)
+        self.assertNotIn(discover.PROMOTE_COPYABILITY_SQL, cursor.calls)
+        self.assertIn("reason=no_candidates", "\n".join(captured.output))
+
+    def test_both_promote_variants_keep_the_tracker_and_hold_filters(self):
+        for sql in (discover.PROMOTE_SQL, discover.PROMOTE_COPYABILITY_SQL):
+            self.assertIn("t.source='tracker_traders'", sql)
+            self.assertIn("tracked_wallet_cull_hold", sql)
+        self.assertNotIn("copyability_pin", discover.PROMOTE_SQL)
+        self.assertNotIn("copyability_pin", discover.PROMOTE_COPYABILITY_SQL)
+
+    def test_copyability_sql_encodes_the_replay_rules(self):
+        sql = discover.COPYABILITY_SQL
+        self.assertIn("interval '30 days'", sql)
+        self.assertIn("median_hold_s < 30", sql)
+        self.assertIn("median_hold_s >= 60", sql)
+        self.assertIn("interval '2 seconds'", sql)
+        self.assertIn(">= 3", sql)
+        self.assertIn("(10), (35)", sql)
+        self.assertIn("0.008", sql)
+        self.assertIn("10x cap", sql)
+        self.assertIn("LEAST(ex.price_sol / en.price_sol, 10)", sql)
+        self.assertEqual(sql.count("%s"), 2)
+        for reason in (
+            "hold_lt_30",
+            "hold_lt_60",
+            "early_lt_3",
+            "early_days_lt_2",
+            "lockstep",
+            "tpd_gt_300",
+            "identity_tag",
+            "career_trades",
+            "career_tokens",
+            "n_copies_lt_8",
+            "replay_nonpositive",
+            "top2_dominated",
+            "walkforward_fail",
+        ):
+            self.assertIn(reason, sql)
+        backfill = discover.BACKFILL_POSITION_TIMESTAMPS_SQL
+        self.assertIn("first_buy_at", backfill)
+        self.assertIn("last_sell_at", backfill)
+        self.assertNotIn("copy_ok", backfill)
+        self.assertNotIn("won", backfill)
+        self.assertNotIn("early", backfill)
+
+    def test_replay_formula_caps_the_multiple_and_charges_the_fee(self):
+        self.assertEqual(
+            discover.replay_pnl_sol(Decimal("1"), Decimal("1.2")),
+            Decimal("0.0032"),
+        )
+        self.assertEqual(
+            discover.replay_pnl_sol(Decimal("1"), Decimal("100")),
+            Decimal("0.848"),
+        )
+        self.assertIsNone(discover.replay_pnl_sol(0, Decimal("1")))
+        buy = datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc)
+        prints = [
+            (buy, Decimal("1")),
+            (buy + timedelta(seconds=10), Decimal("1")),
+            (buy + timedelta(seconds=35), Decimal("1")),
+            (buy + timedelta(seconds=125), Decimal("1.2")),
+        ]
+        sell = buy + timedelta(seconds=120)
+        self.assertEqual(
+            discover.replay_from_prints(prints, buy, sell, 10),
+            Decimal("0.0032"),
+        )
+        self.assertEqual(
+            discover.replay_from_prints(prints, buy, sell, 35),
+            Decimal("0.0032"),
+        )
+
+    def test_tape_fixture_rejects_scalper_and_lockstep_and_keeps_the_patient(self):
+        now = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+        train = now - timedelta(days=20)
+        test = now - timedelta(days=3)
+        entries = []
+        prints = {}
+
+        scalper_buy = train
+        entries.append({
+            "wallet": "scalper",
+            "mint": "SCALP",
+            "first_buy": scalper_buy,
+            "first_sell": scalper_buy + timedelta(seconds=8),
+        })
+        prints["SCALP"] = [
+            (scalper_buy, Decimal("1")),
+            (scalper_buy + timedelta(seconds=10), Decimal("1")),
+            (scalper_buy + timedelta(seconds=13), Decimal("1")),
+        ]
+
+        for index, mint in enumerate(("L1", "L2", "L3")):
+            buy = train if index < 2 else test
+            sell = buy + timedelta(seconds=120)
+            for wallet in ("lock_a", "lock_b"):
+                entries.append({
+                    "wallet": wallet,
+                    "mint": mint,
+                    "first_buy": buy,
+                    "first_sell": sell,
+                })
+            prints[mint] = [
+                (buy, Decimal("1")),
+                (buy + timedelta(seconds=10), Decimal("1")),
+                (buy + timedelta(seconds=125), Decimal("1.2")),
+            ]
+
+        for index in range(9):
+            buy = (train if index < 6 else test) + timedelta(minutes=index + 1)
+            sell = buy + timedelta(seconds=120)
+            mint = f"P{index}"
+            entries.append({
+                "wallet": "patient",
+                "mint": mint,
+                "first_buy": buy,
+                "first_sell": sell,
+            })
+            prints[mint] = [
+                (buy, Decimal("1")),
+                (buy + timedelta(seconds=10), Decimal("1")),
+                (buy + timedelta(seconds=35), Decimal("1")),
+                (buy + timedelta(seconds=125), Decimal("1.2")),
+            ]
+
+        scored = discover.score_copyability_tape(entries, prints, now)
+        self.assertEqual(scored["scalper"]["reject_reason"], "hold_lt_30")
+        self.assertFalse(scored["scalper"]["eligible"])
+        self.assertEqual(scored["lock_a"]["reject_reason"], "lockstep")
+        self.assertEqual(scored["lock_b"]["reject_reason"], "lockstep")
+        self.assertEqual(scored["lock_a"]["lockstep_peer"], "lock_b")
+        self.assertGreaterEqual(scored["lock_a"]["lockstep_n"], 3)
+        self.assertIsNone(scored["patient"]["reject_reason"])
+        self.assertTrue(scored["patient"]["eligible"])
+        self.assertEqual(scored["patient"]["rank"], 1)
+        self.assertTrue(scored["patient"]["would_be_active"])
+        self.assertEqual(scored["patient"]["n_copies_35"], 9)
+        self.assertEqual(scored["patient"]["mean_pnl_35"], Decimal("0.0032"))
+        self.assertEqual(scored["patient"]["mean_pnl_10"], Decimal("0.0032"))
+        self.assertGreater(scored["patient"]["pnl_ex_top2_35"], 0)
+        self.assertGreater(scored["patient"]["train_mean_35"], 0)
+        self.assertGreater(scored["patient"]["test_mean_35"], 0)
+        self.assertGreaterEqual(scored["patient"]["median_hold_s"], 60)
+        self.assertGreaterEqual(scored["patient"]["early_mints"], 3)
+        self.assertGreaterEqual(scored["patient"]["early_days"], 2)
 
 
 if __name__ == "__main__":
