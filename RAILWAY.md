@@ -1,4 +1,6 @@
-# Railway — discover
+# Railway — Successful Wallet Discovery
+
+**Service name:** Successful Wallet Discovery
 
 **What this service does**
 

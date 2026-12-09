@@ -1,5 +1,8 @@
-# wallet-ops-discover
-NINETY PAPER Successful Wallet Discovery — Solana Tracker mint→trader harvest for Wallet Ops Core.
+# Successful Wallet Discovery
+
+**Service name:** Successful Wallet Discovery
+
+NINETY PAPER harvest of Solana Tracker mint traders for Wallet Ops Core.
 
 Paper only. `python connect_matrix.py` (or `MATRIX_RUN=1 python discover.py`) finds a working Supabase login. See RAILWAY.md.
 
@@ -12,6 +15,7 @@ Paper only. `python connect_matrix.py` (or `MATRIX_RUN=1 python discover.py`) fi
 - **Batch size:** `DISCOVER_TOP_FRACTION` (default `0.20`). `1` harvests the whole ranked window. `20` and `20%` mean the same quintile.
 - **Window:** `DISCOVER_WINDOW_HOURS` (default `10`). Only outcomes newer than that many hours are ranked. The Railway cron stays `0 */8 * * *`.
 - **Rescan:** `DISCOVER_RESCAN=1` harvests mints already ledgered `ok` or `empty`. Unset skips those. A ledger row with `status=error` stays eligible either way.
+- **Copyability promote:** `DISCOVERY_COPYABILITY_PROMOTE` is `off` (unset), `propose`, or `apply`. Unset keeps the legacy rank promote and does not write the audit table. `propose` still runs that promote, then scores our tape into `wallet_ops.discovery_copyability_audit` without a second `is_active` update. `apply` is off unless Maestro sets it: the rank promote is skipped and `source='tracker_traders'` is set from the replay, capped at 40. `source='copyability_pin'` is never updated. An open cull hold is never turned on.
 
 ## Top 20%
 
