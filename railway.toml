@@ -4,5 +4,5 @@ dockerfilePath = "Dockerfile"
 
 [deploy]
 startCommand = "python discover.py"
-cronSchedule = "0 */8 * * *"
+cronSchedule = "0 */4 * * *"
 restartPolicyType = "NEVER"

@@ -154,7 +154,7 @@ def window_hours(value=None):
     """How many hours of outcomes a run ranks. Default 10.
 
     DISCOVER_WINDOW_HOURS accepts 10 or 10h. Zero, negative, and non-numeric
-    values log a warning and use 10. The cron stays every 8 hours; the window
+    values log a warning and use 10. The cron is every 4 hours; the window
     is longer so a token that appears just after a run is still visible next time.
     """
     if value is None:
